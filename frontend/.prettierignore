@@ -1,0 +1,4 @@
+# Written by Next.js itself (next dev rewrites them), so their format is Next's, not ours.
+tsconfig.json
+next-env.d.ts
+AGENTS.md

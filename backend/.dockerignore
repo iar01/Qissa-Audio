@@ -1,0 +1,19 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.env
+data
+tests/fixtures/generated
+# Only the small test fixtures go into the image. Real audiobooks dropped into this folder for
+# load tests are mounted at run time instead (see scripts/upload_book.py).
+tests/fixtures/*.mp3
+!tests/fixtures/book_*.mp3
+!tests/fixtures/cbr_*.mp3
+!tests/fixtures/good_*.mp3
+!tests/fixtures/low_*.mp3
+!tests/fixtures/not_audio.mp3
+!tests/fixtures/retail_*.mp3
+!tests/fixtures/take_*.mp3
+!tests/fixtures/vbr_*.mp3

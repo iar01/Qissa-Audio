@@ -1,0 +1,287 @@
+# Qissa Audio: chapter upload and analysis service.
+#
+#   docker compose up --build             the whole site on http://localhost:3000: the web app,
+#                                         the API on http://localhost:8000 (docs at /docs), Postgres,
+#                                         Redis, migrations and the background worker
+#   docker compose up -d --scale api=3 --scale worker=3
+#                                         more API containers behind the load balancer (lb), and
+#                                         more workers, for heavy upload days
+#   docker compose --profile test up -d db-test
+#                                         a throwaway Postgres on localhost:5433 for the tests
+#   docker compose --profile test run --rm --build tests
+#                                         the whole backend test suite inside Docker, with fpcalc
+#   docker compose --profile test run --rm tests python scripts/load_test.py --url http://lb:8000
+#                                         parallel-upload load test against the running API
+#
+# Every value has a default, so a .env file is optional. See .env.example.
+#
+# Images: built here they are tagged qissa/<name>:local. On a server, set QISSA_REGISTRY and
+# QISSA_TAG in .env to run the images CI published instead (see .github/workflows/ci.yml):
+#   docker compose pull && docker compose up -d --no-build
+
+# Settings shared by the API, the worker and the migrations. The app reaches Postgres through
+# PgBouncer (DB_PGBOUNCER tells it to skip its own prepared-statement cache, which a
+# transaction pool cannot keep).
+x-api-env: &api-env
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-qissa}:${POSTGRES_PASSWORD:-qissa}@pgbouncer:6432/${POSTGRES_DB:-qissa}
+  DB_PGBOUNCER: "1"
+  AUDIO_DIR: /data/audio
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-300}
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+  REDIS_URL: redis://redis:6379/0
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+  # Trust X-Forwarded-For from the load balancer, so logs and rate limits see the real client.
+  FORWARDED_ALLOW_IPS: "*"
+  # The first admin, created when there are no users yet (later changes here have no effect;
+  # use scripts/create_user.py). Set your own in .env.
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@qissa.local}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-qissa-admin}
+  ADMIN_NAME: ${ADMIN_NAME:-Admin}
+  # 1 when the site is served over HTTPS, so the session cookie is never sent in the clear.
+  COOKIE_SECURE: ${COOKIE_SECURE:-0}
+  # Chapter uploads per user per minute (0: no limit). The browser waits out a 429 and resends.
+  UPLOADS_PER_MINUTE: ${UPLOADS_PER_MINUTE:-300}
+  RETIRED_RETENTION_DAYS: ${RETIRED_RETENTION_DAYS:-30}
+  # One JSON object per log line, with the request ID (app/observability.py). "text" to read by eye.
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  # Set to require "Authorization: Bearer <token>" on the API's GET /metrics.
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-qissa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qissa}
+      POSTGRES_DB: ${POSTGRES_DB:-qissa}
+    # Tuned for many small writes: a larger WAL and checkpoints spread out, so bursts of inserts
+    # don't trigger a checkpoint storm. synchronous_commit stays on: a committed upload is never lost.
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE:-768MB}
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - wal_compression=on
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - min_wal_size=256MB
+      - -c
+      - checkpoint_timeout=10min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500
+    shm_size: 256mb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Job queue for the background worker, and pub/sub for live updates in the browser.
+  # Host port 6380 so it never clashes with a Redis already on 6379 (for example in WSL).
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Connection pooler between every API and worker process and Postgres.
+  pgbouncer:
+    build: ./deploy/pgbouncer
+    image: ${QISSA_REGISTRY:-qissa}/pgbouncer:${QISSA_TAG:-local}
+    environment:
+      DB_HOST: db
+      DB_USER: ${POSTGRES_USER:-qissa}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-qissa}
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_POOL_SIZE:-25}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Runs the Alembic migrations once, then exits. The API waits for it to succeed.
+  # It talks to Postgres directly: schema changes don't belong in a transaction pool.
+  migrate:
+    build: ./backend
+    image: ${QISSA_REGISTRY:-qissa}/api:${QISSA_TAG:-local}
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    environment:
+      <<: *api-env
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-qissa}:${POSTGRES_PASSWORD:-qissa}@db:5432/${POSTGRES_DB:-qissa}
+      DB_PGBOUNCER: "0"
+    # Read-only: a migration may compute something from the stored files (0016 hashes them).
+    volumes:
+      - audio_data:/data/audio:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: ./backend
+    image: ${QISSA_REGISTRY:-qissa}/api:${QISSA_TAG:-local}
+    environment: *api-env
+    volumes:
+      - audio_data:/data/audio
+    # No host port: the load balancer (lb) is the way in, so this service can be scaled.
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+
+  # Load balancer: spreads requests over every api replica. The API's address for the browser,
+  # the website and the load test (http://localhost:8000).
+  lb:
+    image: nginx:1.28-alpine
+    environment:
+      LB_MAX_BODY_MB: ${LB_MAX_BODY_MB:-320}
+    volumes:
+      - ./deploy/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/lb-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # The Next.js site. It forwards /api/* to the API, so the browser talks to one origin.
+  web:
+    build:
+      context: ./frontend
+      args:
+        API_URL: http://lb:8000
+    image: ${QISSA_REGISTRY:-qissa}/web:${QISSA_TAG:-local}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    restart: unless-stopped
+    depends_on:
+      lb:
+        condition: service_healthy
+
+  # Fingerprints new chapters and decides them (active, or waiting for a person). Same image
+  # as the API; scale it with --scale worker=N.
+  worker:
+    build: ./backend
+    image: ${QISSA_REGISTRY:-qissa}/api:${QISSA_TAG:-local}
+    command: ["python", "-m", "app.worker"]
+    environment: *api-env
+    volumes:
+      - audio_data:/data/audio
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+
+  # Test database only. tmpfs keeps it fast and empty on every start.
+  db-test:
+    image: postgres:16-alpine
+    profiles: ["test"]
+    environment:
+      POSTGRES_USER: qissa
+      POSTGRES_PASSWORD: qissa
+      POSTGRES_DB: qissa_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qissa -d qissa_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # Runs pytest in the API image (plus dev tools), so the tests get the same fpcalc as production.
+  tests:
+    build:
+      context: ./backend
+      args:
+        INSTALL_DEV: "1"
+    profiles: ["test"]
+    environment:
+      TEST_DATABASE_URL: postgresql+asyncpg://qissa:qissa@db-test:5432/qissa_test
+      # Database 1, so tests never touch the queue or events of a running stack.
+      TEST_REDIS_URL: redis://redis:6379/1
+      # The account scripts/load_test.py and scripts/upload_book.py sign in with.
+      QISSA_EMAIL: ${ADMIN_EMAIL:-admin@qissa.local}
+      QISSA_PASSWORD: ${ADMIN_PASSWORD:-qissa-admin}
+    depends_on:
+      db-test:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "pytest"]
+
+  # PgBouncer in front of the test database, set up like the production one (transaction mode).
+  pgbouncer-test:
+    build: ./deploy/pgbouncer
+    profiles: ["test"]
+    environment:
+      DB_HOST: db-test
+      DB_USER: qissa
+      DB_PASSWORD: qissa
+      DEFAULT_POOL_SIZE: "10"
+    depends_on:
+      db-test:
+        condition: service_healthy
+
+  # The same suite with every query going through PgBouncer, as the API's do in production:
+  #   docker compose --profile test run --rm --build tests-pgbouncer
+  # Migrations still go straight to Postgres, as the migrate service does.
+  tests-pgbouncer:
+    build:
+      context: ./backend
+      args:
+        INSTALL_DEV: "1"
+    profiles: ["test"]
+    environment:
+      TEST_DATABASE_URL: postgresql+asyncpg://qissa:qissa@pgbouncer-test:6432/qissa_test
+      TEST_MIGRATION_DATABASE_URL: postgresql+asyncpg://qissa:qissa@db-test:5432/qissa_test
+      TEST_DB_PGBOUNCER: "1"
+      TEST_REDIS_URL: redis://redis:6379/1
+    depends_on:
+      pgbouncer-test:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "-m", "pytest"]
+
+volumes:
+  pgdata:
+  audio_data:
+  redis_data:

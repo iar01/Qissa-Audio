@@ -1,0 +1,110 @@
+# Checks that run on `git commit` (and `git push`), so broken code never reaches the repository.
+#
+# One-time setup, from the repository root, with backend\.venv activated:
+#   python -m pip install -r backend/requirements-dev.txt     (ruff, pre-commit, pre-commit-hooks)
+#   python -m pre_commit install
+#   cd frontend; npm ci
+# Run everything by hand:  python -m pre_commit run --all-files
+#
+# Every hook is `python -m <tool>` from that environment rather than a tool pre-commit downloads:
+# Windows Application Control blocks the .exe launchers those downloaded tools start with, and
+# the versions then come from requirements-dev.txt like everything else.
+# CI runs the same hooks (.github/workflows/ci.yml), so skipping them locally only delays the failure.
+
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      # Repository hygiene (pre-commit-hooks).
+      - id: trailing-whitespace
+        name: trim trailing whitespace
+        entry: python -m pre_commit_hooks.trailing_whitespace_fixer --markdown-linebreak-ext=md
+        language: system
+        types: [text]
+      - id: end-of-file-fixer
+        name: end files with one newline
+        entry: python -m pre_commit_hooks.end_of_file_fixer
+        language: system
+        types: [text]
+      - id: check-yaml
+        name: valid YAML
+        entry: python -m pre_commit_hooks.check_yaml
+        language: system
+        types: [yaml]
+      - id: check-toml
+        name: valid TOML
+        entry: python -m pre_commit_hooks.check_toml
+        language: system
+        types: [toml]
+      - id: check-merge-conflict
+        name: no merge conflict markers
+        entry: python -m pre_commit_hooks.check_merge_conflict
+        language: system
+        types: [text]
+      - id: check-case-conflict
+        name: no names that differ only in case
+        entry: python -m pre_commit_hooks.check_case_conflict
+        language: system
+      - id: detect-private-key
+        name: no private keys
+        entry: python -m pre_commit_hooks.detect_private_key
+        language: system
+        types: [text]
+      - id: check-added-large-files
+        name: no files over 2.5 MB
+        entry: python -m pre_commit_hooks.check_added_large_files --maxkb=2500
+        language: system
+      - id: no-audiobooks
+        name: no real audio in git
+        entry: python scripts/hooks/check_audio.py
+        language: system
+        files: '\.(?i:mp3|wav|m4a|m4b|aac|flac|ogg|opus|webm|wma|aiff)$'
+      - id: no-env-files
+        name: no .env files (only .env.example)
+        entry: .env files hold secrets. Commit .env.example instead.
+        language: fail
+        files: '(^|/)\.env(\.(?!example$)[^/]*)?$'
+
+      # Backend: the ruff version and rules of backend/requirements-dev.txt and pyproject.toml.
+      - id: ruff-check
+        name: ruff check (backend)
+        entry: python -m ruff check --fix --exit-non-zero-on-fix
+        language: system
+        types_or: [python, pyi]
+        files: ^backend/
+      - id: ruff-format
+        name: ruff format (backend)
+        entry: python -m ruff format
+        language: system
+        types_or: [python, pyi]
+        files: ^backend/
+
+      # Frontend. Needs `npm ci` in frontend/ once.
+      - id: eslint
+        name: eslint (frontend)
+        entry: python scripts/hooks/frontend.py eslint
+        language: system
+        files: ^frontend/.*\.(ts|tsx|js|mjs)$
+      - id: prettier
+        name: prettier (frontend)
+        entry: python scripts/hooks/frontend.py prettier
+        language: system
+        files: ^frontend/.*\.(ts|tsx|js|mjs|css|json|md)$
+      - id: tsc
+        name: typescript (frontend)
+        entry: python scripts/hooks/frontend.py tsc
+        language: system
+        files: ^frontend/.*\.(ts|tsx)$
+        pass_filenames: false
+
+      # Before a push: the frontend unit tests (about a second). The backend suite needs Postgres,
+      # Redis and fpcalc, so it runs in Docker and in CI instead.
+      - id: vitest
+        name: vitest (frontend)
+        entry: python scripts/hooks/frontend.py test
+        language: system
+        files: ^frontend/
+        pass_filenames: false
+        stages: [pre-push]

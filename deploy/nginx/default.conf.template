@@ -1,0 +1,64 @@
+# Load balancer in front of the API containers (docker compose up --scale api=N).
+# The nginx image fills in ${...} from the environment when it starts.
+
+# Docker's DNS. "resolve" below re-reads it, so replicas added or removed by --scale are
+# picked up within 10 seconds without restarting nginx.
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+upstream qissa_api {
+    zone qissa_api 64k;
+    # Uploads take seconds to minutes, so round robin would pile them onto one replica.
+    # least_conn sends each request to the replica with the fewest open requests.
+    least_conn;
+    server api:8000 resolve max_fails=3 fail_timeout=10s;
+    # Reused connections to the replicas, so each request skips a TCP handshake.
+    keepalive 64;
+}
+
+log_format qissa '$remote_addr "$request" $status $body_bytes_sent '
+                 'upstream=$upstream_addr rt=$request_time urt=$upstream_response_time';
+
+server {
+    listen 8000;
+    access_log /var/log/nginx/access.log qissa;
+
+    # Above the API's own MAX_UPLOAD_MB, so the API answers an oversized file with its JSON
+    # error (413 file_too_large) instead of nginx's HTML page.
+    client_max_body_size ${LB_MAX_BODY_MB}m;
+    client_body_timeout 300s;
+
+    # Stream request bodies to the API as they arrive. Without this nginx would write every
+    # 300 MB upload to its own disk first, doubling the I/O and delaying the API's hashing.
+    proxy_request_buffering off;
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 600s;
+    proxy_read_timeout 600s;
+    # Only retry a request that never reached a replica; an upload is never sent twice.
+    proxy_next_upstream error timeout;
+    proxy_next_upstream_tries 2;
+
+    # Live updates (Server-Sent Events): pass each event on at once, and keep the stream open.
+    location = /api/events {
+        proxy_pass http://qissa_api;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+
+    location / {
+        proxy_pass http://qissa_api;
+    }
+
+    location = /lb-health {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+}

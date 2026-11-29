@@ -1,0 +1,253 @@
+# CI/CD for Qissa: checks every push and pull request, then publishes images and deploys master.
+#
+#   checks ──► backend-tests (direct Postgres, and through PgBouncer) ──┐
+#          ──► frontend (lint, types, unit tests, production build) ────┼──► images ──► deploy
+#                                                                        │   (PRs: build only;
+#                                                                        │    master: push to GHCR)
+#
+# Speed: pip, npm and pre-commit caches; Next.js build cache; Docker layers cached in the
+# GitHub Actions cache (BuildKit, mode=max), so unchanged layers (apt, pip, npm ci) are never
+# rebuilt. Superseded runs on the same pull request are cancelled.
+#
+# Deploy runs only when the DEPLOY_HOST secret is set (see the deploy job), so forks and fresh
+# clones get a green pipeline without a server.
+
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ["**.md", "screenshots/**"]
+  pull_request:
+    paths-ignore: ["**.md", "screenshots/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Cancel an outdated pull request run; never cancel a run on master halfway through a deploy.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "22"
+  FORCE_COLOR: "1"
+
+jobs:
+  # Everything .pre-commit-config.yaml checks on a developer's machine, run again here so a
+  # skipped hook (git commit --no-verify) is still caught. The frontend hooks run in `frontend`.
+  checks:
+    name: Lint and hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      # Only the hook tools, at the versions pinned in requirements-dev.txt (no need for the
+      # whole backend here; the tests run in the Docker image).
+      - name: Install the hook tools
+        run: python -m pip install $(grep -E '^(ruff|pre-commit|pre-commit-hooks)==' backend/requirements-dev.txt)
+      - name: Run hooks on every file
+        env:
+          SKIP: eslint,prettier,tsc,vitest
+        run: python -m pre_commit run --all-files --show-diff-on-failure
+
+  backend-tests:
+    name: Backend tests (${{ matrix.db }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        # Production queries go through PgBouncer in transaction mode; test both ways.
+        db: [postgres, pgbouncer]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: qissa
+          POSTGRES_PASSWORD: qissa
+          POSTGRES_DB: qissa_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U qissa -d qissa_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+
+      # The tests run in the API image plus dev tools: the same Python, ffmpeg and fpcalc as
+      # production, and the same image `docker compose --profile test run tests` uses locally.
+      - name: Build the test image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          build-args: INSTALL_DEV=1
+          tags: qissa-tests:ci
+          load: true
+          cache-from: type=gha,scope=backend-tests
+          cache-to: type=gha,scope=backend-tests,mode=max
+
+      - name: Start PgBouncer
+        if: matrix.db == 'pgbouncer'
+        run: |
+          docker build -t qissa-pgbouncer:ci deploy/pgbouncer
+          docker run -d --name pgbouncer --network host \
+            -e DB_HOST=127.0.0.1 -e DB_USER=qissa -e DB_PASSWORD=qissa -e DEFAULT_POOL_SIZE=10 \
+            qissa-pgbouncer:ci
+          for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 6432 && exit 0; sleep 1; done
+          docker logs pgbouncer; exit 1
+
+      - name: Run pytest
+        run: |
+          if [ "${{ matrix.db }}" = "pgbouncer" ]; then
+            db_url=postgresql+asyncpg://qissa:qissa@127.0.0.1:6432/qissa_test
+            pgbouncer=1
+          else
+            db_url=postgresql+asyncpg://qissa:qissa@127.0.0.1:5432/qissa_test
+            pgbouncer=0
+          fi
+          docker run --rm --network host \
+            -e TEST_DATABASE_URL="$db_url" \
+            -e TEST_MIGRATION_DATABASE_URL=postgresql+asyncpg://qissa:qissa@127.0.0.1:5432/qissa_test \
+            -e TEST_DB_PGBOUNCER="$pgbouncer" \
+            -e TEST_REDIS_URL=redis://127.0.0.1:6379/1 \
+            qissa-tests:ci python -m pytest -p no:cacheprovider --durations=10
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: checks
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint -- --max-warnings=0
+      - run: npx prettier --check .
+      # Route types (LayoutProps, PageProps) are generated, not committed.
+      - run: npx next typegen
+      - run: npx tsc --noEmit
+      - run: npm test
+      # Next.js keeps a build cache; restoring it makes the production build much faster.
+      - name: Cache the Next.js build
+        uses: actions/cache@v4
+        with:
+          path: frontend/.next/cache
+          key: nextjs-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}-${{ hashFiles('frontend/**/*.ts', 'frontend/**/*.tsx', 'frontend/**/*.css') }}
+          restore-keys: |
+            nextjs-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}-
+      - run: npm run build
+
+  # Builds every image on pull requests (a broken Dockerfile fails the PR) and publishes them
+  # to GitHub Container Registry from master, tagged with the commit SHA and `latest`.
+  images:
+    name: Image ${{ matrix.image.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [backend-tests, frontend]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - { name: api, context: backend }
+          - { name: web, context: frontend, args: "API_URL=http://lb:8000" }
+          - { name: pgbouncer, context: deploy/pgbouncer }
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Registry path (lower case, as GHCR requires)
+        run: echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ matrix.image.name }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.image.context }}
+          build-args: ${{ matrix.image.args }}
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=image-${{ matrix.image.name }}
+          cache-to: type=gha,scope=image-${{ matrix.image.name }},mode=max
+          provenance: true
+          sbom: true
+
+  # Pulls the new images on the server and restarts the stack; the migrate service applies any
+  # new migration before the API starts. Needs these repository secrets:
+  #   DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY (private key), DEPLOY_KNOWN_HOSTS (ssh-keyscan
+  #   output), and optionally DEPLOY_PATH (where the repository is cloned, default ~/qissma).
+  # The server's .env sets QISSA_REGISTRY=ghcr.io/<owner>/<repo>; it needs `docker login ghcr.io`
+  # once if the packages are private. Protect the `production` environment to require approval.
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: images
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - name: Skip when no server is configured
+        if: env.DEPLOY_HOST == ''
+        run: echo "::notice::DEPLOY_HOST is not set, so nothing was deployed. The images are published."
+      - name: Deploy over SSH
+        if: env.DEPLOY_HOST != ''
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/qissma' }}
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TAG: ${{ github.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key "$DEPLOY_USER@$DEPLOY_HOST" "set -e
+            cd $DEPLOY_PATH
+            git fetch --quiet origin && git checkout --quiet $TAG
+            export QISSA_TAG=$TAG
+            docker compose pull --quiet
+            docker compose up -d --no-build --remove-orphans
+            docker image prune -f"
