@@ -1,0 +1,109 @@
+{
+  "run": "20261129-210123",
+  "url": "http://lb:8000",
+  "concurrency": 12,
+  "upload": {
+    "files": 17,
+    "bytes": 90874984,
+    "seconds": 1.4496515460004957,
+    "files_per_second": 11.726956072238195,
+    "mb_per_second": 59.7834275993655,
+    "latency_ms": {
+      "p50": 835.504843000308,
+      "p95": 1142.3821245994986,
+      "p99": 1266.331192119942,
+      "max": 1297.3184590000528
+    },
+    "responses": {
+      "201": 17
+    },
+    "errors": []
+  },
+  "outcomes": {
+    "statuses": {
+      "active": 17
+    },
+    "matches": {},
+    "outliers": 0,
+    "quality_scores": {
+      "1": 17
+    },
+    "meets_retail_spec": 0,
+    "background_seconds": 135.18458187100077
+  },
+  "cases": [
+    {
+      "code": "TC1",
+      "name": "Parallel upload",
+      "passed": true,
+      "details": [
+        "17 files, 0.08 GB in 1.4 s",
+        "Throughput: 11.7 files/s, 59.8 MB/s",
+        "Latency per upload: p50 836 ms, p95 1,142 ms, p99 1,266 ms, max 1,297 ms",
+        "Responses: 201: 17"
+      ]
+    },
+    {
+      "code": "TC2",
+      "name": "Health under load",
+      "passed": true,
+      "details": [
+        "1 probes, 0 not 200",
+        "Latency: p50 32 ms, p95 32 ms, p99 32 ms, max 32 ms"
+      ]
+    },
+    {
+      "code": "TC3",
+      "name": "Background checks",
+      "passed": true,
+      "details": [
+        "17 chapters checked in 135 s (0.1 per second)",
+        "Still processing after 3600 s: 0"
+      ]
+    },
+    {
+      "code": "TC4",
+      "name": "Exact duplicates",
+      "passed": true,
+      "details": [
+        "51 copies of 17 files sent in parallel",
+        "Caught: renamed 17/17, retagged 17/17, other-book 17/17",
+        "Nothing stored twice, and nothing added to the other book"
+      ]
+    },
+    {
+      "code": "TC5",
+      "name": "Near-duplicates",
+      "passed": true,
+      "details": [
+        "5 of 5 re-encoded copies opened a review against their original",
+        "Shared audio: 100% to 100% (95% or more means the same recording)"
+      ]
+    },
+    {
+      "code": "TC6",
+      "name": "Race",
+      "passed": true,
+      "details": [
+        "20 copies of a 3.3 MB file: 200: 19, 201: 1",
+        "Every duplicate points to the one original"
+      ]
+    },
+    {
+      "code": "TC7",
+      "name": "One file per chapter",
+      "passed": true,
+      "details": [
+        "1 books checked, 0 problems"
+      ]
+    }
+  ],
+  "books": [
+    {
+      "title": "audio",
+      "book_id": "lt-261129-210123-001",
+      "files": 17
+    }
+  ],
+  "passed": true
+}

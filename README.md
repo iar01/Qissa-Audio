@@ -164,6 +164,11 @@ cd frontend; npm ci; npm run lint; npx next typegen; npx tsc --noEmit; npm test;
 The backend tests run against a real, throwaway Postgres. They include ten identical uploads sent at once, of which exactly
 one must be stored. Pre-commit hooks and GitHub Actions run the same checks on every commit and push.
 
+**Load test with real audiobooks** (`backend/scripts/load_test_library.py`, 7 cases: parallel upload, health under load,
+background checks, renamed, re-tagged and cross-book copies, re-encoded near-duplicates, a 20-way race, one file per chapter).
+All 7 passed on a full audiobook
+(17 chapters uploaded in 1.4 s, every copy caught, exactly one file stored in a 20-way race). Results and run commands are in the [guide](docs/Qissa-Audio-Guide.pdf).
+
 ## Settings
 
 Copy `.env.example` to `.env` only to change something, such as ports, the admin, or upload limits. Three things to know:
