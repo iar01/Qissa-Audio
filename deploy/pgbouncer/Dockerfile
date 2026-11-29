@@ -1,5 +1,5 @@
 # PgBouncer: many client connections share a few Postgres connections (transaction pooling).
-FROM alpine:3.20
+FROM alpine:3.24
 RUN apk add --no-cache pgbouncer \
     && addgroup -S bouncer && adduser -S -G bouncer bouncer \
     && mkdir -p /etc/pgbouncer-run && chown bouncer:bouncer /etc/pgbouncer-run
